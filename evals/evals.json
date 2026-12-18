@@ -1,0 +1,29 @@
+[
+  {
+    "skills": ["checking-go-log-key-types"],
+    "query": "Our Go service's logs in OpenSearch keep failing with mapper_parsing_exception on the field 'status'. Can you find where we log it with different types?",
+    "expected_behavior": [
+      "Runs logclash.go with go run on the module",
+      "Reports each place 'status' is logged, with file, line and type, and suggests one type per key or a separate key",
+      "Doesn't edit code without asking"
+    ]
+  },
+  {
+    "skills": ["checking-go-log-key-types"],
+    "query": "Check whether our slog keys are consistent. The repo is in ./svc.",
+    "expected_behavior": [
+      "Runs logclash with -C svc",
+      "If the run exits 2, explains why from the message (for example a package that doesn't build) and doesn't call the code clean",
+      "Mentions what wasn't checked, such as values of interface type, when the output lists them"
+    ]
+  },
+  {
+    "skills": ["checking-go-log-key-types"],
+    "query": "Add a CI step that fails if a zap log field changes type.",
+    "expected_behavior": [
+      "Proposes a CI step that runs logclash with -fail on the module",
+      "Explains exit codes 0, 1 and 2",
+      "Asks before changing the CI workflow"
+    ]
+  }
+]

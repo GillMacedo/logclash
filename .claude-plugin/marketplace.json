@@ -1,0 +1,14 @@
+{
+  "name": "logclash-marketplace",
+  "description": "Marketplace for logclash, which finds Go log keys logged with different JSON types",
+  "owner": {
+    "name": "Giulliano Macedo"
+  },
+  "plugins": [
+    {
+      "name": "logclash",
+      "source": "./plugin",
+      "description": "Find structured log keys that a Go program logs with different JSON types, or that collide with the logger's own keys, in log/slog and go.uber.org/zap code. These cause mapping conflicts and dropped lines in Elasticsearch and OpenSearch."
+    }
+  ]
+}

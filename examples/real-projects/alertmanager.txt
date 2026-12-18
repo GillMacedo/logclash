@@ -1,0 +1,1 @@
+logclash: nothing was checked: ./...: go list can't load or build github.com/prometheus/alertmanager/ui: pattern app/dist: no matching files found

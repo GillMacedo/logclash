@@ -1,0 +1,15 @@
+logclash: ./...
+  7 packages, 34 slog calls, 37 typed values under 13 keys
+
+2 findings
+
+"url" is logged as a string and an object
+  string  handler/delete.go:47  slog: "url", labelsString (string)
+          handler/push.go:78  slog: "url", labelsString (string)
+  object  main.go:83  slog: "url", *externalURL (*url.URL)
+  A field can't be both an object and a value. Elasticsearch and OpenSearch reject the lines that disagree with the field's first mapping, and they treat a dot in a key as nesting.
+
+"source" is written by log/slog's handlers and also logged by hand in 2 places
+  handler/push.go:117  slog: "source", r.RemoteAddr
+  handler/push.go:155  slog: "source", r.RemoteAddr
+  With the default slog handlers the line then has two "source" keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with slog.Group.

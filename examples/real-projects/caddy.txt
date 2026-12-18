@@ -1,0 +1,15 @@
+logclash: ./...
+  49 packages, 253 zap calls, 254 typed values under 94 keys
+  not checked: 25 values or calls whose key or type isn't known before run time (-v lists them)
+
+2 findings
+
+"not_after" is logged as a string and a number
+  string  modules/caddypki/ca.go:252  zap: zap.String("not_after", issuerCert.NotAfter.String())
+  number  modules/caddytls/internalissuer.go:129  zap: zap.Time("not_after", issuerCert.NotAfter): number with zap's production encoder, a string with the development encoder
+  Log stores that set a field's type from the first value they see, such as Elasticsearch and OpenSearch, reject or drop the lines that disagree. Use one type for the key, or give the other one its own key.
+
+"tls" is logged as a bool and an object
+  bool    modules/caddyhttp/app.go:628  zap: zap.Bool("tls", useTLS)
+  object  modules/caddyhttp/autohttps.go:509  zap: zap.Reflect("tls", app.tlsApp)
+  A field can't be both an object and a value. Elasticsearch and OpenSearch reject the lines that disagree with the field's first mapping, and they treat a dot in a key as nesting.

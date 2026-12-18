@@ -1,0 +1,13 @@
+{
+  "name": "logclash",
+  "version": "0.1.0",
+  "description": "Find Go log keys logged with different JSON types (a string here, a number or object there), which Elasticsearch, OpenSearch and similar stores reject as mapping conflicts. Reads Go source for log/slog and go.uber.org/zap calls, including wrappers, and refuses code that doesn't build.",
+  "author": {
+    "name": "Giulliano Macedo",
+    "url": "https://github.com/GillMacedo"
+  },
+  "homepage": "https://github.com/GillMacedo/logclash",
+  "repository": "https://github.com/GillMacedo/logclash",
+  "license": "MIT",
+  "keywords": ["go", "golang", "slog", "zap", "structured-logging", "elasticsearch", "opensearch", "mapping-conflict", "json-logs", "static-analysis"]
+}

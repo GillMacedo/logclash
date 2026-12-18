@@ -1,0 +1,4 @@
+logclash: ./...
+  3 packages, 37 slog calls, 35 typed values under 10 keys
+
+No clashes in the keys that were checked.

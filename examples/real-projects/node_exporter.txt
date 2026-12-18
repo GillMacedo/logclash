@@ -1,0 +1,34 @@
+logclash: ./...
+  3 packages, 215 slog calls, 264 typed values under 66 keys
+
+4 findings
+
+"cpu" is logged as a string and a number
+  string  collector/cpu_linux.go:291  slog: "cpu", cpu (string)
+          collector/cpu_linux.go:296  slog: "cpu", cpu (string)
+          collector/cpu_linux.go:314  slog: "cpu", cpu (string)
+           and 1 more
+  number  collector/cpu_linux.go:423  slog: "cpu", i (int64)
+          collector/cpu_linux.go:430  slog: "cpu", i (int64)
+          collector/cpu_linux.go:436  slog: "cpu", i (int64)
+           and 9 more
+  Log stores that set a field's type from the first value they see, such as Elasticsearch and OpenSearch, reject or drop the lines that disagree. Use one type for the key, or give the other one its own key.
+
+"device" is logged as a string and an object
+  string  collector/diskstats_linux.go:415  slog: "device", dev (string)
+          collector/ethtool_linux.go:405  slog: "device", device (string)
+          collector/ethtool_linux.go:407  slog: "device", device (string)
+           and 15 more
+  object  collector/mountstats_linux.go:560  slog: "device", mountpointIdentifier (nfsMountpointIdentifier)
+          collector/mountstats_linux.go:569  slog: "device", deviceIdentifier (nfsDeviceIdentifier)
+  A field can't be both an object and a value. Elasticsearch and OpenSearch reject the lines that disagree with the field's first mapping, and they treat a dot in a key as nesting.
+
+"metric" is logged as a string and an object
+  string  collector/textfile.go:227  slog: "metric", *mf.Name (string)
+  object  collector/textfile.go:82  slog: "metric", metric (*io_prometheus_client.Metric)
+  A field can't be both an object and a value. Elasticsearch and OpenSearch reject the lines that disagree with the field's first mapping, and they treat a dot in a key as nesting.
+
+"type" is logged as a string and a number
+  string  collector/filesystem_linux.go:81  slog: "type", labels.fsType (string)
+  number  collector/wifi_linux.go:179  slog: "type", ifi.Type (wifi.InterfaceType)
+  Log stores that set a field's type from the first value they see, such as Elasticsearch and OpenSearch, reject or drop the lines that disagree. Use one type for the key, or give the other one its own key.

@@ -1,0 +1,5 @@
+logclash: ./...
+  15 packages, 80 slog calls, 87 typed values under 31 keys
+  not checked: 5 values or calls whose key or type isn't known before run time (-v lists them)
+
+No clashes in the keys that were checked.

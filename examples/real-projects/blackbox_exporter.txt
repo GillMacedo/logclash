@@ -1,0 +1,11 @@
+logclash: ./...
+  4 packages, 196 slog calls, 218 typed values under 63 keys
+  not checked: 3 values or calls whose key or type isn't known before run time (-v lists them)
+
+1 finding
+
+"rcode" is logged as a string and a number
+  string  prober/dns.go:111  slog: "rcode", rcode (string)
+  number  prober/dns.go:118  slog: "rcode", rcode (int)
+          prober/dns.go:121  slog: "rcode", rcode (int)
+  Log stores that set a field's type from the first value they see, such as Elasticsearch and OpenSearch, reject or drop the lines that disagree. Use one type for the key, or give the other one its own key.
