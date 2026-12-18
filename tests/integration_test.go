@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -236,6 +237,38 @@ func TestFindingsMatchRealOutput(t *testing.T) {
 			}
 			if strings.Join(got, ",") != strings.Join(c.want, ",") {
 				t.Errorf("logclash reports %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestJSONUncheckedByReason(t *testing.T) {
+	for _, tc := range []struct {
+		name, call string
+		want       map[string]int
+	}{
+		{"count repeated reasons", `slog.Info("event", "known", true, key, 1, key, 2, "orphan")`,
+			map[string]int{"key is not a constant string": 2, "key with no value": 1}},
+		{"empty object", `slog.Info("event", "known", true)`, map[string]int{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFiles(t, dir, map[string]string{
+				"go.mod":  "module example.test/logs\n\ngo 1.22\n",
+				"main.go": "package main\nimport \"log/slog\"\nfunc main() { key := \"dynamic\"; _ = key; " + tc.call + " }\n",
+			})
+			r := runTool(t, "-json", "-C", dir)
+			if r.code != 0 {
+				t.Fatalf("logclash: exit %d: %s", r.code, r.stderr)
+			}
+			var j struct {
+				UncheckedByReason map[string]int `json:"unchecked_by_reason"`
+			}
+			if err := json.Unmarshal([]byte(r.stdout), &j); err != nil {
+				t.Fatalf("bad JSON: %v\n%s", err, r.stdout)
+			}
+			if j.UncheckedByReason == nil || !maps.Equal(j.UncheckedByReason, tc.want) {
+				t.Errorf("unchecked_by_reason = %#v, want %#v", j.UncheckedByReason, tc.want)
 			}
 		})
 	}

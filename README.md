@@ -145,7 +145,7 @@ Output from Caddy at the commit above:
 - `-C dir`: check the module in `dir`. File positions are shown relative to it.
 - `-tags tags`: build tags, passed to `go list`.
 - `-v`: list every value or call that couldn't be checked, with the reason.
-- `-json`: print the result as JSON (`findings`, `unchecked`, counts).
+- `-json`: print the result as JSON (`findings`, `unchecked`, counts). The `unchecked_by_reason` object counts entries in `unchecked` by their `text` reason. It is empty when there are no unchecked entries.
 - `-fail`: exit 1 when there are findings.
 
 Exit codes: 0 done, 1 with `-fail` when there are findings, 2 when nothing could be checked. `go run` turns every non-zero exit code into 1, so build the tool if you need to tell them apart.
