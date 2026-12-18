@@ -6,7 +6,8 @@
 // disagree.
 //
 // It reads Go source with go/types, through `go list -export`, and supports
-// log/slog and go.uber.org/zap, including wrapper functions that pass their
+// log/slog, go.uber.org/zap and github.com/rs/zerolog, including wrapper
+// functions that pass their
 // variadic arguments on to them. It uses only the standard library.
 //
 // Packages that don't build, patterns that match nothing, and code with no
@@ -68,7 +69,7 @@ type occurrence struct {
 	path   string // dotted key path, groups and namespaces included
 	kind   Kind
 	pos    token.Position
-	lib    string // "slog" or "zap"
+	lib    string // "slog", "zap" or "zerolog"
 	text   string // short source text
 	note   string // extra detail, such as a zap encoder assumption
 	parent string // set when this occurrence only makes path an object: the child path
@@ -82,7 +83,7 @@ type unchecked struct {
 
 // callSpec says how to read the arguments of a supported call.
 type callSpec struct {
-	form  int // formSlogKV, formSlogAttrs, formZapFields, formSugarKV
+	form  int // formSlogKV, formSlogAttrs, formZapFields, formSugarKV, formZerologField
 	start int // index of the first key, attribute or field argument
 	lib   string
 	via   string // wrapper function name, if any
@@ -93,11 +94,13 @@ const (
 	formSlogAttrs
 	formZapFields
 	formSugarKV
+	formZerologField
 )
 
 const (
-	slogPkg = "log/slog"
-	zapPkg  = "go.uber.org/zap"
+	slogPkg    = "log/slog"
+	zapPkg     = "go.uber.org/zap"
+	zerologPkg = "github.com/rs/zerolog"
 )
 
 // builtinSpecs lists the log calls logclash understands, by types.Func.FullName.
@@ -126,12 +129,18 @@ func init() {
 	builtinSpecs["(*"+zapPkg+".Logger).With"] = callSpec{form: formZapFields, start: 0, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).Logw"] = callSpec{form: formSugarKV, start: 2, lib: "zap"}
 	builtinSpecs["(*"+zapPkg+".SugaredLogger).With"] = callSpec{form: formSugarKV, start: 0, lib: "zap"}
+
+	for _, name := range zerologMethodNames() {
+		builtinSpecs["(*"+zerologPkg+".Event)."+name] = callSpec{form: formZerologField, start: 0, lib: "zerolog"}
+		builtinSpecs["("+zerologPkg+".Context)."+name] = callSpec{form: formZerologField, start: 0, lib: "zerolog"}
+	}
 }
 
 // Keys the default handlers and encoders write themselves.
 var builtinKeys = map[string]map[string]bool{
-	"slog": {"time": true, "level": true, "msg": true, "source": true},
-	"zap":  {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
+	"slog":    {"time": true, "level": true, "msg": true, "source": true},
+	"zap":     {"ts": true, "level": true, "msg": true, "caller": true, "stacktrace": true, "logger": true},
+	"zerolog": {"time": true, "level": true, "message": true, "caller": true, "stack": true},
 }
 
 type refusal struct{ msg string }
@@ -155,7 +164,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: logclash [-fail] [-v] [-json] [-C dir] [-tags tags] [packages]")
-		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog and go.uber.org/zap).")
+		fmt.Fprintln(stderr, "Finds log keys logged with different JSON types (log/slog, go.uber.org/zap and github.com/rs/zerolog).")
 		fmt.Fprintln(stderr, "packages defaults to ./... . Exit codes: 0 done, 1 findings with -fail, 2 nothing could be checked.")
 		fs.PrintDefaults()
 	}
@@ -337,6 +346,7 @@ func analyze(dir, tags string, patterns []string) (*result, error) {
 		specs:    map[string]callSpec{},
 		calls:    map[string]int{},
 		varExprs: map[*types.Var][]ast.Expr{},
+		visited:  map[*ast.CallExpr]bool{},
 	}
 	for k, v := range builtinSpecs {
 		a.specs[k] = v
@@ -367,7 +377,7 @@ func analyze(dir, tags string, patterns []string) (*result, error) {
 		a.walk(cp)
 	}
 	if totalCalls(a.calls) == 0 {
-		return nil, refuse("found no log/slog or go.uber.org/zap log calls in %d package(s), so there was nothing to compare", len(checked))
+		return nil, refuse("found no log/slog, go.uber.org/zap or github.com/rs/zerolog log calls in %d package(s), so there was nothing to compare", len(checked))
 	}
 	sort.Strings(a.wrappers)
 	return &result{
@@ -419,6 +429,7 @@ type analyzer struct {
 	unchecked []unchecked
 	wrappers  []string
 	varExprs  map[*types.Var][]ast.Expr // assignments to logger variables
+	visited   map[*ast.CallExpr]bool    // calls already handled inside a zerolog.Dict chain
 	cur       *checkedPackage
 }
 
@@ -762,10 +773,29 @@ func zapNamespace(info *types.Info, e ast.Expr) (string, bool) {
 	return k, true
 }
 
+func isMarshalZerologObject(info *types.Info, fd *ast.FuncDecl) bool {
+	if fd.Name == nil || fd.Name.Name != "MarshalZerologObject" {
+		return false
+	}
+	fn, _ := info.Defs[fd.Name].(*types.Func)
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || sig.Params().Len() != 1 || sig.Results().Len() != 0 {
+		return false
+	}
+	p, ok := types.Unalias(sig.Params().At(0).Type()).(*types.Pointer)
+	return ok && isNamed(p.Elem(), zerologPkg, "Event")
+}
+
 func (a *analyzer) walk(cp *checkedPackage) {
 	a.cur = cp
 	for _, f := range cp.files {
 		ast.Inspect(f, func(n ast.Node) bool {
+			if fd, ok := n.(*ast.FuncDecl); ok && isMarshalZerologObject(cp.info, fd) {
+				return false
+			}
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -777,6 +807,14 @@ func (a *analyzer) walk(cp *checkedPackage) {
 			spec, ok := a.specs[funcName(fn)]
 			if !ok {
 				return true
+			}
+			if spec.form == formZerologField {
+				if a.visited[call] {
+					return true
+				}
+				if sel, isSel := ast.Unparen(call.Fun).(*ast.SelectorExpr); isSel && a.isZerologDictChain(sel.X) {
+					return true
+				}
 			}
 			a.calls[spec.lib]++
 			prefix := ""
@@ -819,6 +857,8 @@ func (a *analyzer) walk(cp *checkedPackage) {
 				a.zapFields(args, prefix, via)
 			case formSugarKV:
 				a.sugarKV(args, prefix, via)
+			case formZerologField:
+				a.zerologField(call, fn.Name(), prefix, via)
 			}
 			return true
 		})
@@ -1107,6 +1147,8 @@ func hasMethod(t types.Type, name string) bool {
 			return sig.Params().Len() == 0 && sig.Results().Len() == 1 && isNamed(sig.Results().At(0).Type(), slogPkg, "Value")
 		case "MarshalLogObject", "MarshalLogArray":
 			return sig.Params().Len() == 1 && sig.Results().Len() == 1
+		case "MarshalZerologObject":
+			return sig.Params().Len() == 1 && sig.Results().Len() == 0
 		}
 		return true
 	}
@@ -1424,6 +1466,229 @@ func zapAnyKind(t types.Type) (Kind, string) {
 	return jsonKind(t, false)
 }
 
+// zerolog field methods and the kind each writes with zerolog's default JSON encoder.
+var zerologFieldKinds = map[string]Kind{
+	"Str": kString, "Strs": kString, "Stringer": kString, "Stringers": kString,
+	"Bytes": kString, "Hex": kString, "AnErr": kString, "Errs": kString,
+	"Type": kString, "IPAddr": kString, "IPPrefix": kString, "MACAddr": kString,
+	"Bool": kBool, "Bools": kBool,
+	"Object": kObject,
+	"Int":    kNumber, "Ints": kNumber,
+	"Int8": kNumber, "Ints8": kNumber,
+	"Int16": kNumber, "Ints16": kNumber,
+	"Int32": kNumber, "Ints32": kNumber,
+	"Int64": kNumber, "Ints64": kNumber,
+	"Uint": kNumber, "Uints": kNumber,
+	"Uint8": kNumber, "Uints8": kNumber,
+	"Uint16": kNumber, "Uints16": kNumber,
+	"Uint32": kNumber, "Uints32": kNumber,
+	"Uint64": kNumber, "Uints64": kNumber,
+	"Float32": kNumber, "Floats32": kNumber,
+	"Float64": kNumber, "Floats64": kNumber,
+}
+
+func zerologMethodNames() []string {
+	names := []string{
+		"Err", "Dict", "Interface", "Any",
+		"Time", "Times", "Dur", "Durs", "TimeDiff",
+		"Array", "RawJSON", "RawCBOR", "Fields", "EmbedObject",
+	}
+	for k := range zerologFieldKinds {
+		names = append(names, k)
+	}
+	return names
+}
+
+const (
+	zerologTimeNote = "string with zerolog's default TimeFieldFormat, a number with TimeFormatUnix"
+	zerologDurNote  = "number (milliseconds) with zerolog's default DurationFieldUnit"
+)
+
+func zerologCallPos(call *ast.CallExpr) token.Pos {
+	if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		return sel.Sel.Pos()
+	}
+	return call.Pos()
+}
+
+func (a *analyzer) zerologCallText(name string, args []ast.Expr) string {
+	var parts []string
+	for _, arg := range args {
+		parts = append(parts, a.exprText(arg))
+	}
+	s := name + "(" + strings.Join(parts, ", ") + ")"
+	if len(s) > 60 {
+		s = s[:57] + "..."
+	}
+	return s
+}
+
+func (a *analyzer) isZerologDictChain(e ast.Expr) bool {
+	for {
+		call, ok := ast.Unparen(e).(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		fn := calleeFunc(a.cur.info, call)
+		if fn == nil {
+			return false
+		}
+		if funcName(fn) == zerologPkg+".Dict" {
+			return true
+		}
+		if fn.Pkg() == nil || fn.Pkg().Path() != zerologPkg {
+			return false
+		}
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		e = sel.X
+	}
+}
+
+func (a *analyzer) zerologDictChain(e ast.Expr, prefix, via string) {
+	var chain []*ast.CallExpr
+	cur := e
+	for {
+		call, ok := ast.Unparen(cur).(*ast.CallExpr)
+		if !ok {
+			a.skip(e.Pos(), "zerolog.Dict built elsewhere")
+			return
+		}
+		fn := calleeFunc(a.cur.info, call)
+		if fn == nil {
+			a.skip(e.Pos(), "zerolog.Dict built elsewhere")
+			return
+		}
+		if funcName(fn) == zerologPkg+".Dict" {
+			break
+		}
+		if fn.Pkg() == nil || fn.Pkg().Path() != zerologPkg {
+			a.skip(e.Pos(), "zerolog.Dict built elsewhere")
+			return
+		}
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok {
+			a.skip(e.Pos(), "zerolog.Dict built elsewhere")
+			return
+		}
+		chain = append(chain, call)
+		cur = sel.X
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		c := chain[i]
+		a.visited[c] = true
+		cfn := calleeFunc(a.cur.info, c)
+		if cfn == nil {
+			continue
+		}
+		if spec, ok := a.specs[funcName(cfn)]; ok && spec.form == formZerologField {
+			a.calls[spec.lib]++
+			a.zerologField(c, cfn.Name(), prefix, via)
+		}
+	}
+}
+
+func (a *analyzer) zerologField(call *ast.CallExpr, name, prefix, via string) {
+	pos := zerologCallPos(call)
+	switch name {
+	case "Err":
+		// Event.Err(err) always uses zerolog.ErrorFieldName ("error").
+		if len(call.Args) == 1 {
+			a.zerologAdd(pos, prefix, "error", kString, "error message", via, a.zerologCallText(name, call.Args))
+		}
+		return
+	case "Fields":
+		a.skip(pos, "zerolog.Fields adds keys logclash can't see")
+		return
+	case "EmbedObject":
+		a.skip(pos, "zerolog.EmbedObject adds fields logclash can't see")
+		return
+	}
+	if len(call.Args) < 1 {
+		return
+	}
+	key, isConst := constString(a.cur.info, call.Args[0])
+	if !isConst {
+		a.skip(pos, "key is not a constant string")
+		return
+	}
+	switch name {
+	case "Dict":
+		if len(call.Args) != 2 {
+			return
+		}
+		a.zerologAdd(pos, prefix, key, kObject, "", via, fmt.Sprintf("Dict(%q, ...)", key))
+		a.zerologDictChain(call.Args[1], join(prefix, key), via)
+		return
+	case "Time", "Times":
+		a.zerologAdd(pos, prefix, key, kString, zerologTimeNote, via, a.zerologCallText(name, call.Args))
+		return
+	case "Dur", "Durs", "TimeDiff":
+		a.zerologAdd(pos, prefix, key, kNumber, zerologDurNote, via, a.zerologCallText(name, call.Args))
+		return
+	case "Interface", "Any":
+		if len(call.Args) != 2 {
+			return
+		}
+		vt := a.typeOf(call.Args[1])
+		k, note := zerologInterfaceKind(vt)
+		if k == kUnknown {
+			a.skip(pos, "value of type "+a.typeText(vt)+" ("+note+")")
+			return
+		}
+		a.zerologAdd(pos, prefix, key, k, note, via, a.zerologCallText(name, call.Args)+" ("+a.typeText(vt)+")")
+		return
+	case "Array":
+		a.skip(pos, "zerolog.Array element type is not known statically")
+		return
+	case "RawJSON":
+		a.skip(pos, "zerolog.RawJSON value can be any JSON type")
+		return
+	case "RawCBOR":
+		a.skip(pos, "zerolog.RawCBOR value is not checked")
+		return
+	}
+	k, known := zerologFieldKinds[name]
+	if !known {
+		a.skip(pos, "zerolog."+name+" is not a field method logclash knows")
+		return
+	}
+	a.zerologAdd(pos, prefix, key, k, "", via, a.zerologCallText(name, call.Args))
+}
+
+func (a *analyzer) zerologAdd(pos token.Pos, prefix, key string, k Kind, note, via, text string) {
+	path := join(prefix, key)
+	if prefix == "" && builtinKeys["zerolog"][key] {
+		a.add(occurrence{path: path, kind: kUnknown, pos: a.pos(pos), lib: "zerolog", text: via + ": " + text, note: "builtin"})
+	}
+	a.add(occurrence{path: path, kind: k, pos: a.pos(pos), lib: "zerolog", text: via + ": " + text, note: note})
+}
+
+// zerologInterfaceKind returns the kind Event.Interface / Event.Any writes
+// with zerolog's default JSON encoder (LogObjectMarshaler first, then
+// encoding/json).
+func zerologInterfaceKind(t types.Type) (Kind, string) {
+	if t == nil {
+		return kUnknown, "no type information"
+	}
+	t = types.Unalias(t)
+	if isNamed(t, "time", "Time") {
+		return kString, ""
+	}
+	if p, ok := t.(*types.Pointer); ok && isNamed(p.Elem(), "time", "Time") {
+		return kString, ""
+	}
+	if s, ok := t.(*types.Slice); ok && isNamed(s.Elem(), "time", "Time") {
+		return kString, "array"
+	}
+	if hasMethod(t, "MarshalZerologObject") {
+		return kObject, "MarshalZerologObject method"
+	}
+	return jsonKind(t, false)
+}
+
 // finding is one key path logged with more than one kind, or a key the
 // handler writes itself.
 type finding struct {
@@ -1502,13 +1767,13 @@ func report(w io.Writer, label string, r *result, findings []finding, verbose bo
 		}
 	}
 	var libs []string
-	for _, lib := range []string{"slog", "zap"} {
+	for _, lib := range []string{"slog", "zap", "zerolog"} {
 		if n := r.calls[lib]; n > 0 {
 			libs = append(libs, plural(n, lib+" call", lib+" calls"))
 		}
 	}
 	fmt.Fprintf(w, "logclash: %s\n", label)
-	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), strings.Join(libs, " and "),
+	fmt.Fprintf(w, "  %s, %s, %s under %s\n", plural(r.packages, "package", "packages"), joinAnd(libs),
 		plural(countTyped(r.occs), "typed value", "typed values"), plural(len(keys), "key", "keys"))
 	if len(r.wrappers) > 0 {
 		fmt.Fprintf(w, "  wrappers followed: %s\n", strings.Join(r.wrappers, ", "))
@@ -1568,15 +1833,21 @@ func printFinding(w io.Writer, r *result, f finding) {
 			places = fmt.Sprintf("%d places", len(occ))
 		}
 		writer := "log/slog's handlers"
-		if f.lib == "zap" {
+		switch f.lib {
+		case "zap":
 			writer = "zap's JSON encoder"
+		case "zerolog":
+			writer = "zerolog"
 		}
 		fmt.Fprintf(w, "%q is written by %s and also logged by hand in %s\n", f.path, writer, places)
 		printOccs(w, r, "", occ)
-		if f.lib == "slog" {
+		switch f.lib {
+		case "slog":
 			fmt.Fprintf(w, "  With the default slog handlers the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with slog.Group.\n", f.path)
-		} else {
+		case "zap":
 			fmt.Fprintf(w, "  With zap's production encoder config the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with zap.Namespace or zap.Dict.\n", f.path)
+		case "zerolog":
+			fmt.Fprintf(w, "  With zerolog's default field names the line then has two %q keys. JSON parsers disagree on which one wins, and some log stores reject the line. Rename the key, or nest it with Dict.\n", f.path)
 		}
 		return
 	}
