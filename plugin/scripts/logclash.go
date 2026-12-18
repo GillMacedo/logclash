@@ -63,15 +63,23 @@ func (k Kind) String() string {
 	return "unknown"
 }
 
+// prefixOrigin records the WithGroup or zap.Namespace call that introduced a prefix.
+type prefixOrigin struct {
+	what string         // "WithGroup" or "zap.Namespace"
+	pos  token.Position // call position
+}
+
 // occurrence is one place where a key is logged.
 type occurrence struct {
-	path   string // dotted key path, groups and namespaces included
-	kind   Kind
-	pos    token.Position
-	lib    string // "slog" or "zap"
-	text   string // short source text
-	note   string // extra detail, such as a zap encoder assumption
-	parent string // set when this occurrence only makes path an object: the child path
+	path       string // dotted key path, groups and namespaces included
+	kind       Kind
+	pos        token.Position
+	lib        string // "slog" or "zap"
+	text       string // short source text
+	note       string // extra detail, such as a zap encoder assumption
+	parent     string // set when this occurrence only makes path an object: the child path
+	prefixes   map[string]prefixOrigin
+	parentFrom prefixOrigin // WithGroup or zap.Namespace that made path an object
 }
 
 // unchecked is a place that could not be checked statically.
@@ -412,14 +420,15 @@ type checkedPackage struct {
 }
 
 type analyzer struct {
-	fset      *token.FileSet
-	specs     map[string]callSpec
-	calls     map[string]int
-	occs      []occurrence
-	unchecked []unchecked
-	wrappers  []string
-	varExprs  map[*types.Var][]ast.Expr // assignments to logger variables
-	cur       *checkedPackage
+	fset        *token.FileSet
+	specs       map[string]callSpec
+	calls       map[string]int
+	occs        []occurrence
+	unchecked   []unchecked
+	wrappers    []string
+	varExprs    map[*types.Var][]ast.Expr // assignments to logger variables
+	cur         *checkedPackage
+	curPrefixes map[string]prefixOrigin // active WithGroup/zap.Namespace origins for the current call
 }
 
 type mappedImporter struct {
@@ -644,11 +653,35 @@ func isLoggerType(t types.Type) bool {
 	return isNamed(t, slogPkg, "Logger") || isNamed(t, zapPkg, "Logger") || isNamed(t, zapPkg, "SugaredLogger")
 }
 
+func clonePrefixes(src map[string]prefixOrigin) map[string]prefixOrigin {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]prefixOrigin, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func addPrefixOrigin(m map[string]prefixOrigin, prev, seg string, orig prefixOrigin) map[string]prefixOrigin {
+	if m == nil {
+		m = map[string]prefixOrigin{}
+	}
+	cur := prev
+	for _, part := range strings.Split(seg, ".") {
+		cur = join(cur, part)
+		m[cur] = orig
+	}
+	return m
+}
+
 // prefixOf returns the key prefix (group or namespace path) that a logger
-// expression adds, and false if it can't be known.
-func (a *analyzer) prefixOf(e ast.Expr, depth int) (string, bool) {
+// expression adds, the call positions that introduced each segment, and false
+// if the prefix can't be known.
+func (a *analyzer) prefixOf(e ast.Expr, depth int) (string, map[string]prefixOrigin, bool) {
 	if depth > 20 {
-		return "", false
+		return "", nil, false
 	}
 	info := a.cur.info
 	e = ast.Unparen(e)
@@ -656,78 +689,83 @@ func (a *analyzer) prefixOf(e ast.Expr, depth int) (string, bool) {
 	case *ast.CallExpr:
 		fn := calleeFunc(info, x)
 		if fn == nil {
-			return "", true
+			return "", nil, true
 		}
 		sel, isSel := ast.Unparen(x.Fun).(*ast.SelectorExpr)
 		name := funcName(fn)
 		switch name {
 		case "(*" + slogPkg + ".Logger).WithGroup":
 			if !isSel || len(x.Args) != 1 {
-				return "", false
+				return "", nil, false
 			}
-			p, ok := a.prefixOf(sel.X, depth+1)
+			p, orig, ok := a.prefixOf(sel.X, depth+1)
 			g, gok := constString(info, x.Args[0])
 			if !ok || !gok {
-				return "", false
+				return "", nil, false
 			}
 			if g == "" {
-				return p, true
+				return p, orig, true
 			}
-			return join(p, g), true
+			m := addPrefixOrigin(clonePrefixes(orig), p, g, prefixOrigin{what: "WithGroup", pos: a.pos(x.Pos())})
+			return join(p, g), m, true
 		case "(*" + slogPkg + ".Logger).With",
 			"(*" + zapPkg + ".Logger).Sugar", "(*" + zapPkg + ".SugaredLogger).Desugar",
 			"(*" + zapPkg + ".Logger).Named", "(*" + zapPkg + ".SugaredLogger).Named",
 			"(*" + zapPkg + ".Logger).WithOptions", "(*" + zapPkg + ".SugaredLogger).WithOptions":
 			if !isSel {
-				return "", true
+				return "", nil, true
 			}
 			return a.prefixOf(sel.X, depth+1)
 		case "(*" + zapPkg + ".Logger).With", "(*" + zapPkg + ".SugaredLogger).With":
 			if !isSel {
-				return "", true
+				return "", nil, true
 			}
-			p, ok := a.prefixOf(sel.X, depth+1)
+			p, orig, ok := a.prefixOf(sel.X, depth+1)
 			if !ok {
-				return "", false
+				return "", nil, false
 			}
+			m := clonePrefixes(orig)
 			for _, arg := range x.Args {
 				if ns, isNS := zapNamespace(info, arg); isNS {
 					if ns == "" {
-						return "", false
+						return "", nil, false
 					}
+					m = addPrefixOrigin(m, p, ns, prefixOrigin{what: "zap.Namespace", pos: a.pos(arg.Pos())})
 					p = join(p, ns)
 				}
 			}
-			return p, true
+			return p, m, true
 		}
-		return "", true
+		return "", nil, true
 	case *ast.Ident:
 		v, _ := info.Uses[x].(*types.Var)
 		if v == nil || v.IsField() {
-			return "", true
+			return "", nil, true
 		}
 		exprs := a.varExprs[v]
 		if len(exprs) == 0 {
-			return "", true
+			return "", nil, true
 		}
 		first := ""
+		var firstOrig map[string]prefixOrigin
 		for i, ex := range exprs {
 			if id, ok := ast.Unparen(ex).(*ast.Ident); ok && info.Uses[id] == v {
 				continue
 			}
-			p, ok := a.prefixOf(ex, depth+1)
+			p, orig, ok := a.prefixOf(ex, depth+1)
 			if !ok {
-				return "", false
+				return "", nil, false
 			}
 			if i == 0 {
 				first = p
+				firstOrig = orig
 			} else if p != first {
-				return "", false
+				return "", nil, false
 			}
 		}
-		return first, true
+		return first, firstOrig, true
 	}
-	return "", true
+	return "", nil, true
 }
 
 func join(prefix, key string) string {
@@ -780,16 +818,20 @@ func (a *analyzer) walk(cp *checkedPackage) {
 			}
 			a.calls[spec.lib]++
 			prefix := ""
+			var prefixes map[string]prefixOrigin
 			if sel, isSel := ast.Unparen(call.Fun).(*ast.SelectorExpr); isSel {
 				if _, isMethod := cp.info.Selections[sel]; isMethod {
-					p, ok := a.prefixOf(sel.X, 0)
+					p, orig, ok := a.prefixOf(sel.X, 0)
 					if !ok {
 						a.skip(call.Pos(), "the logger's group or namespace prefix can't be worked out")
 						return true
 					}
 					prefix = p
+					prefixes = orig
 				}
 			}
+			a.curPrefixes = clonePrefixes(prefixes)
+			defer func() { a.curPrefixes = nil }()
 			args := call.Args
 			if spec.start > len(args) {
 				return true
@@ -870,6 +912,9 @@ func (a *analyzer) skip(p token.Pos, reason string) {
 }
 
 func (a *analyzer) add(o occurrence) {
+	if len(a.curPrefixes) > 0 {
+		o.prefixes = clonePrefixes(a.curPrefixes)
+	}
 	a.occs = append(a.occs, o)
 }
 
@@ -1209,6 +1254,7 @@ func (a *analyzer) zapFields(args []ast.Expr, prefix, via string) {
 				a.skip(arg.Pos(), "zap.Namespace with a key that is not a constant string")
 				return
 			}
+			a.curPrefixes = addPrefixOrigin(a.curPrefixes, prefix, ns, prefixOrigin{what: "zap.Namespace", pos: a.pos(arg.Pos())})
 			prefix = join(prefix, ns)
 			continue
 		}
@@ -1322,6 +1368,7 @@ func (a *analyzer) sugarKV(args []ast.Expr, prefix, via string) {
 					a.skip(arg.Pos(), "zap.Namespace with a key that is not a constant string")
 					return
 				}
+				a.curPrefixes = addPrefixOrigin(a.curPrefixes, prefix, ns, prefixOrigin{what: "zap.Namespace", pos: a.pos(arg.Pos())})
 				prefix = join(prefix, ns)
 				continue
 			}
@@ -1464,6 +1511,8 @@ func findClashes(occs []occurrence) []finding {
 			p.path = strings.Join(parts[:i], ".")
 			p.kind = kObject
 			p.parent = o.path
+			p.prefixes = nil
+			p.parentFrom = o.prefixes[p.path]
 			add(p)
 		}
 	}
@@ -1613,7 +1662,11 @@ func printOccs(w io.Writer, r *result, kind string, occ []occurrence) {
 	for _, o := range occ {
 		text := o.text
 		if o.parent != "" {
-			text = fmt.Sprintf("%s (as the parent of %q)", text, o.parent)
+			if o.parentFrom.what != "" {
+				text = fmt.Sprintf("%s (as the parent of %q, via %s at %s)", text, o.parent, o.parentFrom.what, r.rel(o.parentFrom.pos))
+			} else {
+				text = fmt.Sprintf("%s (as the parent of %q)", text, o.parent)
+			}
 		}
 		if o.note != "" && o.note != "builtin" {
 			text += ": " + o.note
@@ -1668,6 +1721,7 @@ type jsonPlace struct {
 	Text string `json:"text"`
 	Note string `json:"note,omitempty"`
 	Of   string `json:"parent_of,omitempty"`
+	From string `json:"prefix_from,omitempty"`
 }
 
 type jsonFinding struct {
@@ -1693,7 +1747,11 @@ func reportJSON(w io.Writer, r *result, findings []finding) error {
 		if note == "builtin" {
 			note = ""
 		}
-		return jsonPlace{Pos: r.rel(o.pos), Text: o.text, Note: note, Of: o.parent}
+		from := ""
+		if o.parentFrom.what != "" {
+			from = fmt.Sprintf("%s at %s", o.parentFrom.what, r.rel(o.parentFrom.pos))
+		}
+		return jsonPlace{Pos: r.rel(o.pos), Text: o.text, Note: note, Of: o.parent, From: from}
 	}
 	out := jsonResult{Packages: r.packages, Calls: r.calls, Typed: countTyped(r.occs), Wrappers: r.wrappers, Findings: []jsonFinding{}, Unchecked: []jsonPlace{}}
 	if out.Wrappers == nil {

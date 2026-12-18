@@ -467,3 +467,110 @@ func TestReadmeExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupAndNamespaceOrigin(t *testing.T) {
+	// 1. slog WithGroup in examples/shop shows WithGroup call position, while
+	// dotted key "order.id" on line 67 does not.
+	cmd := exec.Command(tool, "-C", "../examples/shop")
+	cmd.Env = baseEnv
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("examples/shop failed: %v\n%s", err, out)
+	}
+	text := string(out)
+	wantWithGroup := `(as the parent of "order.id", via WithGroup at internal/orders/orders.go:64)`
+	if !strings.Contains(text, wantWithGroup) {
+		t.Fatalf("missing WithGroup origin %q in output:\n%s", wantWithGroup, text)
+	}
+	wantDotted := `(*applog.Logger).Warn: "order.id", o.ID (string) (as the parent of "order.id")` + "\n"
+	if !strings.Contains(text, wantDotted) {
+		t.Fatalf("dotted key should not carry a WithGroup origin:\n%s", text)
+	}
+
+	// JSON output carries prefix_from for WithGroup and omits it for dotted keys.
+	jcmd := exec.Command(tool, "-json", "-C", "../examples/shop")
+	jcmd.Env = baseEnv
+	jout, err := jcmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("examples/shop -json failed: %v\n%s", err, jout)
+	}
+	var parsed struct {
+		Findings []struct {
+			Key   string `json:"key"`
+			Kinds map[string][]struct {
+				Pos  string `json:"pos"`
+				Of   string `json:"parent_of"`
+				From string `json:"prefix_from"`
+			} `json:"kinds"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(jout, &parsed); err != nil {
+		t.Fatalf("unmarshal json: %v\n%s", err, jout)
+	}
+	foundWithGroup, foundDotted := false, false
+	for _, f := range parsed.Findings {
+		if f.Key != "order" {
+			continue
+		}
+		for _, p := range f.Kinds["object"] {
+			if p.Pos == "internal/orders/orders.go:65" && p.From == "WithGroup at internal/orders/orders.go:64" {
+				foundWithGroup = true
+			}
+			if p.Pos == "internal/orders/orders.go:67" && p.From == "" {
+				foundDotted = true
+			}
+		}
+	}
+	if !foundWithGroup || !foundDotted {
+		t.Fatalf("unexpected JSON prefix_from: foundWithGroup=%v foundDotted=%v\n%s", foundWithGroup, foundDotted, jout)
+	}
+
+	// 2. zap.Namespace (both With(zap.Namespace(...)) and inline zap.Namespace(...))
+	// in a temp module using the vendored zap package.
+	dir := t.TempDir()
+	// Copy vendor and go.mod from tests/testdata/zapsvc so the temp module builds offline.
+	modBytes, err := os.ReadFile("testdata/zapsvc/go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), modBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vendorAbs, err := filepath.Abs("testdata/zapsvc/vendor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(vendorAbs, filepath.Join(dir, "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	mainGo := `package main
+
+import "go.uber.org/zap"
+
+func main() {
+	l, _ := zap.NewProduction()
+	l.Info("flat", zap.String("http", "ok"), zap.String("req", "ok"))
+	withNS := l.With(zap.Namespace("http"))
+	withNS.Info("grouped", zap.Int("status", 200))
+	l.Info("inline", zap.Namespace("req"), zap.String("id", "abc"))
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zcmd := exec.Command(tool, "-C", dir)
+	zcmd.Env = baseEnv
+	zout, err := zcmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("zap namespace check failed: %v\n%s", err, zout)
+	}
+	ztext := string(zout)
+	for _, want := range []string{
+		`(as the parent of "http.status", via zap.Namespace at main.go:8)`,
+		`(as the parent of "req.id", via zap.Namespace at main.go:10)`,
+	} {
+		if !strings.Contains(ztext, want) {
+			t.Fatalf("missing %q in zap output:\n%s", want, ztext)
+		}
+	}
+}
