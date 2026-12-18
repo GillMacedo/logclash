@@ -48,8 +48,8 @@ It runs `go list -export` on the packages, which compiles them like `go build` d
     
     "order" is logged as a string and an object
       string  internal/orders/orders.go:74  slog: "order", o.ID (string)
-      object  internal/orders/orders.go:65  slog: "id", o.ID (string) (as the parent of "order.id")
-              internal/orders/orders.go:65  slog: "carrier", "ups" (string) (as the parent of "order.carrier")
+      object  internal/orders/orders.go:65  slog: "id", o.ID (string) (as the parent of "order.id", via WithGroup at internal/orders/orders.go:64)
+              internal/orders/orders.go:65  slog: "carrier", "ups" (string) (as the parent of "order.carrier", via WithGroup at internal/orders/orders.go:64)
               internal/orders/orders.go:67  (*applog.Logger).Warn: "order.id", o.ID (string) (as the parent of "order.id")
       A field can't be both an object and a value. Elasticsearch and OpenSearch reject the lines that disagree with the field's first mapping, and they treat a dot in a key as nesting.
     
