@@ -152,6 +152,81 @@ func TestZapKindsMatchRealOutput(t *testing.T) {
 	compareKinds(t, "testdata/zapkinds", []string{"any_iface"}, "level", "msg")
 }
 
+func TestZerologKindsMatchRealOutput(t *testing.T) {
+	compareKinds(t, "testdata/zerologkinds", []string{"if_iface", "any_err_iface"}, "level", "message")
+}
+
+func TestZerologClashesAndDict(t *testing.T) {
+	// Copy the vendored zerolog test module into a temp dir with a custom main.go
+	// that exercises type clashes, nested Dict paths, builtin key collisions, and
+	// a Dict built in a separate variable.
+	tmp := t.TempDir()
+	srcDir := filepath.Join("testdata", "zerologkinds")
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	absVendor, err := filepath.Abs(filepath.Join(srcDir, "vendor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(absVendor, filepath.Join(tmp, "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"os"
+	"time"
+
+	"github.com/rs/zerolog"
+)
+
+func main() {
+	log := zerolog.New(os.Stdout)
+	log.Info().Str("status", "ok").Dur("took", time.Second).Msg("one")
+	log.Info().Int("status", 200).Str("took", "1s").Msg("two")
+	log.Info().Dict("req", zerolog.Dict().Int("code", 200).Str("method", "GET")).Msg("three")
+	log.Info().Str("req.code", "200").Str("method", "POST").Msg("four")
+	log.Info().Str("message", "dup").Msg("five")
+	d := zerolog.Dict().Int("status", 500)
+	log.Info().Dict("extra", d).Msg("six")
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "main.go"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GOFLAGS", "-mod=vendor")
+	res, err := analyze(tmp, "", []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range findClashes(res.occs) {
+		p := f.path
+		if f.builtin {
+			p += " (builtin)"
+		}
+		got = append(got, p)
+	}
+	sort.Strings(got)
+	want := []string{"message (builtin)", "req.code", "status", "took"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	// The standalone d := zerolog.Dict().Int("status", 500) passed to Dict("extra", d)
+	// must be reported as unchecked and must not leak "status" at the top level.
+	if len(res.unchecked) != 1 || !strings.Contains(res.unchecked[0].reason, "zerolog.Dict built elsewhere") {
+		t.Fatalf("unchecked = %+v, want 1 zerolog.Dict built elsewhere", res.unchecked)
+	}
+}
+
 func TestFindClashesDottedAndGroups(t *testing.T) {
 	occs := []occurrence{
 		{path: "http.status", kind: kNumber},

@@ -155,24 +155,24 @@ Exit codes: 0 done, 1 with `-fail` when there are findings, 2 when nothing could
 | Finding | When |
 |---|---|
 | Logged as two types | The same key path has values that end up as more than one of string, number, bool and object in JSON. Arrays count as their elements, as Elasticsearch treats them |
-| A value and an object | A key path holds a value in one place and is an object in another: a struct or map, `slog.Group`, `WithGroup`, `zap.Namespace`, `zap.Dict`, `zap.Object`, or the parent of a dotted key such as `"http.status"` |
-| Written by the logger and by hand | A top-level key named `time`, `level`, `msg` or `source` (slog), or `ts`, `level`, `msg`, `caller`, `stacktrace` or `logger` (zap's production config) |
+| A value and an object | A key path holds a value in one place and is an object in another: a struct or map, `slog.Group`, `WithGroup`, `zap.Namespace`, `zap.Dict`, `zap.Object`, zerolog `Dict` or `Object`, or the parent of a dotted key such as `"http.status"` |
+| Written by the logger and by hand | A top-level key named `time`, `level`, `msg` or `source` (slog), `ts`, `level`, `msg`, `caller`, `stacktrace` or `logger` (zap's production config), or `time`, `level`, `message`, `caller` or `stack` (zerolog's defaults) |
 
 ### How it works out a value's JSON type
 
-| Value | log/slog JSON handler | zap JSON encoder |
-|---|---|---|
-| strings, named string types | string | string, or the `String` method's string under `zap.Any` |
-| integers, floats, named numeric types | number | number for built-in types; a named type with a `String` method is a string under `zap.Any` |
-| `time.Duration` | number (nanoseconds) | number with the production encoder (seconds), string with the development encoder |
-| `time.Time` | string | number with the production encoder, string with the development encoder |
-| `error` | string (its message) | string (its message) |
-| type with `MarshalText` | string | string through `zap.Reflect` or `zap.Any` |
-| struct, map, `[]slog.Attr`, `zap.Object`, type with `MarshalLogObject` | object | object |
-| `[]byte` | string (base64) | string (base64) |
-| `any`, other interfaces, `slog.Value`, `LogValuer`, `MarshalJSON` | not checked | not checked |
+| Value | log/slog JSON handler | zap JSON encoder | zerolog JSON encoder |
+|---|---|---|---|
+| strings, named string types | string | string, or the `String` method's string under `zap.Any` | string (`Str`, `Stringer`, `Interface`/`Any`) |
+| integers, floats, named numeric types | number | number for built-in types; a named type with a `String` method is a string under `zap.Any` | number (`Int`/`Float64`/etc., and `Interface`/`Any` via `encoding/json`) |
+| `time.Duration` | number (nanoseconds) | number with the production encoder (seconds), string with the development encoder | number (milliseconds by default via `Dur`/`TimeDiff`, nanoseconds via `Interface`/`Any`) |
+| `time.Time` | string | number with the production encoder, string with the development encoder | string (RFC3339 by default via `Time` or `Interface`/`Any`; number with `TimeFormatUnix*`) |
+| `error` | string (its message) | string (its message) | string (`Err`, `AnErr`, `Errs`); `Interface`/`Any` on `error` is not checked |
+| type with `MarshalText` | string | string through `zap.Reflect` or `zap.Any` | string through `Interface` or `Any` |
+| struct, map, `[]slog.Attr`, `zap.Object`, `MarshalLogObject`, `MarshalZerologObject` | object | object | object (`Object`, `Dict`, or `Interface`/`Any`) |
+| `[]byte` | string (base64) | string (base64) | string (`Bytes` raw/escaped, `Hex`, or base64 via `Interface`/`Any`) |
+| `any`, other interfaces, `slog.Value`, `LogValuer`, `MarshalJSON`, `RawJSON`, `Array` | not checked | not checked | not checked |
 
-`TestSlogKindsMatchRealOutput` and `TestZapKindsMatchRealOutput` log one key per row of this table through the real slog handler and the real zap encoder and compare the type in the output with the prediction.
+`TestSlogKindsMatchRealOutput`, `TestZapKindsMatchRealOutput` and `TestZerologKindsMatchRealOutput` log one key per row of this table through the real slog handler, zap encoder and zerolog encoder and compare the type in the output with the prediction.
 
 ### What it refuses
 
@@ -180,7 +180,7 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 
 - A package that doesn't build: a syntax error, a file cut off partway, a type error, garbage or binary data in a `.go` file, a missing import, or a dependency that doesn't compile. One broken package refuses the whole run; pass narrower patterns to check the rest.
 - A directory with no `go.mod`, an invalid `go.mod`, a missing directory, a file passed to `-C`, a pattern that matches nothing, or files all excluded by build constraints.
-- Code with no `slog` or `zap` calls it understands, or calls where no key has both a constant name and a value of known type.
+- Code with no `slog`, `zap` or `zerolog` calls it understands, or calls where no key has both a constant name and a value of known type.
 
 ## Limits
 
@@ -191,7 +191,7 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 - **Only direct calls.** Calls through an interface (a `Logger` interface in your code) and `logr` are not followed. Wrappers are found when they pass their own `...any` or `...zap.Field` parameter straight to a supported call.
 - **Run-time types.** Values of interface type and types with `LogValue` or `MarshalJSON` methods are counted as not checked (`-v` lists them).
 - **Test files** (`_test.go`) aren't read.
-- **zap's time and duration encoders** are assumed to be the production defaults (numbers). Caddy and others change them.
+- **zap's and zerolog's time and duration formats** are assumed to be the defaults (zap production numbers; zerolog RFC3339 strings for `Time` and millisecond numbers for `Dur`). Changing `TimeFieldFormat` or encoder configs can change those types.
 - **The go command must match.** `logclash` reads compiler export data, so it runs `go list` with the Go that built it (`GOTOOLCHAIN=local`). A module that needs a newer Go is refused with go's message; run `logclash` with that Go.
 - **Not tested** on Windows or macOS, with zap versions other than 1.28.0, with Go versions other than 1.22.12 and 1.27.4, against a running Elasticsearch or OpenSearch, through `go install ...@v0.1.0` (that needs the published repo), or in a live Claude Code session.
 
@@ -205,7 +205,7 @@ Each of these exits 2 with nothing on standard output, with and without `-fail` 
 
 **Does it run my program or send my code anywhere?** It doesn't run your program and has no network code. It runs `go list -export`, which compiles your packages and may download modules the way `go build` does.
 
-**Does it support zerolog, logrus or logr?** Not yet. `log/slog` and `go.uber.org/zap` (including `SugaredLogger`) are supported.
+**Does it support zerolog, logrus or logr?** `log/slog`, `go.uber.org/zap` (including `SugaredLogger`) and `github.com/rs/zerolog` are supported. `logrus` and `logr` are not supported yet.
 
 **How is this different from sloglint or loggercheck?** Those check each call: key naming, constant keys, attributes vs key-value pairs, odd argument counts. `logclash` compares every place a key is logged across the module and reports keys whose JSON type differs.
 
